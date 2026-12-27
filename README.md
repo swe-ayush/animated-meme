@@ -1,49 +1,112 @@
-# Payment Orchestration & Ledger Engine
+# Payment Orchestration and Ledger Engine
 
-Go payment gateway prototype following `payment_orchestration_ledger_engine_technical_specification_v1_1.md` and the supplied HLD. PostgreSQL is authoritative for payment, provider-attempt, and ledger state. Redis is an optional fast path and routing-statistics store.
+A Go service that takes a payment request, routes it to one of several providers, and records the result in a double-entry ledger. It is built around one question: **what happens when a provider charges the customer but the response never arrives?**
 
-## Run locally
+The answer here is that the payment becomes `UNKNOWN`, never `FAILED`. A background worker asks the provider what happened and posts the charge to the ledger exactly once.
 
-1. Start PostgreSQL, PgBouncer, and Redis with `docker compose up -d`.
-2. Copy `.env.example` to `.env` and adjust the connection settings if needed.
-3. Start the gateway with `go run ./cmd/api`.
+This is a prototype. The providers are mocks with configurable failures, not live Razorpay or Stripe integrations.
 
-Startup runs ordered SQL migrations under a PostgreSQL transaction advisory lock, seeds the mock providers, then starts the HTTP server and reconciliation loop. The service listens on `:8080` by default.
+## Architecture
 
-## API
+```mermaid
+flowchart LR
+    Client -->|POST /api/pay| API[Payment service]
+    API -->|idempotency fast path, routing weights| Redis[(Redis)]
+    API -->|payments, attempts, ledger| PG[(PostgreSQL)]
+    API -->|rate-limited call| Providers[Mock providers]
+    Worker[Reconciliation worker] -->|claim with SKIP LOCKED| PG
+    Worker -->|status lookup| Providers
+    Worker -->|aggregate outcomes| Redis
+```
 
-`POST /api/pay` accepts a single gateway request. The caller supplies `merchant_id`, `ref_id`, `idempotency_key`, `amount` in minor units, `currency`, and `payment_mode`. Provider selection is internal.
+PostgreSQL is the source of truth. Redis only makes things faster: if it is down, payments still work and routing uses the configured weights.
 
-`GET /api/pay/{txn_id}` reads current state from the primary database. `GET /healthz` checks PostgreSQL readiness.
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: payment stored
+    PENDING --> PROCESSING: attempt stored, then provider called
+    PROCESSING --> CAPTURED: success
+    PROCESSING --> FAILED: declined
+    PROCESSING --> UNKNOWN: timeout or lost response
+    UNKNOWN --> CAPTURED: reconciled
+    UNKNOWN --> FAILED: reconciled
+```
 
-For a matching `(merchant_id, idempotency_key)`, retries return the current payment. Reusing the key with a different canonical request fingerprint returns HTTP 409. Redis uses a 30-second SET NX fast path; the PostgreSQL unique constraint remains authoritative.
+## Try it
 
-## Payment and recovery behavior
+You need Go 1.25+ and Docker.
 
-Provider attempts are stored before calling a provider and use the payment ID as a stable provider idempotency reference. A provider timeout, lost response, or rate limit leaves an unresolved payment. Reconciliation checks the persisted provider reference; when the provider reports no matching operation, it safely retries with the same provider idempotency reference.
+```bash
+make up      # PostgreSQL, PgBouncer and Redis
+make demo    # lose a provider response, then watch it recover (about 35 seconds)
+```
 
-The reconciliation loop runs immediately at startup and then every five minutes. It claims a bounded batch with `FOR UPDATE SKIP LOCKED`, a lease, and a fixed worker pool. Failed or unresolved lookups use exponential backoff capped at one hour with jitter. The provider limiter is local to each service process; it does not enforce a global rate across replicas.
+To run the API itself, use `cp .env.example .env && make run`, then:
 
-Captured state, the unique logical ledger posting, and balanced debit/credit entries commit in one PostgreSQL transaction. A repeated capture cannot create another posting. New capture postings debit `provider_clearing` and credit `merchant_payable:<merchant_id>`. Monthly ledger partitions are created for the next 12 months and refreshed daily; the default partition retains existing rows and catches writes outside that horizon.
+```bash
+curl localhost:8080/api/pay -H 'Content-Type: application/json' -d '{
+  "merchant_id": "shop-1", "ref_id": "order-42", "idempotency_key": "order-42-try-1",
+  "amount": 49900, "currency": "INR", "payment_mode": "UPI"}'
+```
 
-## Redis data and failure handling
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/pay` | Create a payment. `amount` is in minor units (paise). |
+| `GET /api/pay/{txn_id}` | Read the current state |
+| `GET /healthz` | Check that PostgreSQL is reachable |
 
-- `payment:idem:{sha256(merchant_id, idempotency_key)}`: short-lived duplicate fast-path key.
-- `payment:routing:base-weights`: configured provider weights, initialized from PostgreSQL when missing.
-- `payment:routing:outcome-queue`: bounded FIFO list, maximum 2048 events.
-- `payment:routing:outcomes`: aggregate outcome counts.
-- `payment:routing:window:{five-minute-epoch}`: rolling provider outcomes, retained for 24 hours.
+## Design decisions
 
-Lua scripts acknowledge events while updating counters atomically and drain a batch when the queue reaches capacity. Outcome delivery is best effort and repeated calls can count twice. A periodic worker also aggregates every five seconds. Provider routing uses the current and previous five-minute windows; when Redis is unavailable or has no recent observations, it falls back to configured PostgreSQL weights. Payment creation and ledger posting continue without Redis.
+**Idempotency.** A unique constraint on `(merchant_id, idempotency_key)` decides who wins. Redis `SET NX` catches quick duplicates earlier but is never trusted alone. Each request is fingerprinted, so reusing a key with different details returns HTTP 409.
 
-`MOCK_RAZORPAY_OUTCOME` and `MOCK_STRIPE_OUTCOME` accept `SUCCESS`, `FAILED`, `UNKNOWN`, `TIMEOUT`, `RATE_LIMITED`, or `LOST_RESPONSE`. Optional `MOCK_*_STATUS_OUTCOME` and `MOCK_*_LATENCY_MS` values control reconciliation and delayed responses. These modes support failure-path validation; they do not represent live provider guarantees.
+**Attempt stored before the call.** If the process dies during a provider call, the database already shows which provider to ask. The payment ID is the provider's idempotency key, so asking again is safe.
+
+**Capture and ledger in one transaction.** A payment cannot be `CAPTURED` without its debit and credit. A unique constraint on `(txn_id, posting_type)` stops a second posting.
+
+**Reconciliation.** Workers claim due payments using `FOR UPDATE SKIP LOCKED` and a lease, so replicas don't take the same work. Each sweep continues until no due payments are left. Unresolved payments back off from 5 minutes up to an hour, with jitter.
+
+**Routing.** Weights follow each provider's success rate over the current and previous five-minute windows. Timeouts count against a provider just as failures do. A failing provider keeps a tenth of its weight, so the service notices when it recovers.
+
+## Measurements
+
+From `cmd/loadtest` with 32 clients for 10 seconds, on a Windows 11 laptop (Ryzen 5 5500U, 8 GB RAM) that also ran the load generator, with PostgreSQL and Redis in Docker Desktop. The API connected directly to PostgreSQL, and the mock providers answered instantly.
+
+| Provider pacing | Throughput | p50 | p99 |
+|---|---|---|---|
+| Default, one call per 100 ms per provider | 18 requests/s | 1.65 s | 3.24 s |
+| Off (`PROVIDER_MIN_INTERVAL_MS=0`) | 265 requests/s | 120 ms | 279 ms |
+
+By default the provider limit is the bottleneck, on purpose. About 1 in 11 requests was a retry of an existing key. Afterwards every captured payment had exactly two ledger entries, and debits equalled credits.
+
+Claiming a batch of 20 from 500,000 payments, 100,000 of them unresolved, took about 90 ms without the partial index in migration 005 and 1.5 ms with it (median of 7 runs).
+
+## Tests
+
+```bash
+make test               # unit tests
+make test-integration   # adds PostgreSQL and Redis tests; needs make up
+```
+
+The integration tests cover concurrent requests with one key, concurrent ledger posting, competing reconciliation workers, recovery of a lost response, timeouts lowering routing weight, and upgrades from the original schema. PostgreSQL tests run in a temporary schema. CI runs everything with the race detector.
 
 ## Configuration
 
-Environment variables override `.env` values: `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `REDIS_ADDR`, `HTTP_ADDR`, and `MIGRATIONS_DIR`. PostgreSQL defaults match the local Compose stack. Set `DB_TEST_DSN` to run the isolated PostgreSQL integration tests.
+Environment variables override `.env`.
 
-## Validation
+| Variable | Default | Purpose |
+|---|---|---|
+| `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | Local Compose stack | PostgreSQL connection |
+| `REDIS_ADDR` | `localhost:6379` | Redis address |
+| `HTTP_ADDR` | `:8080` | Listen address |
+| `PROVIDER_MIN_INTERVAL_MS` | `100` | Gap between calls to one provider; `0` turns pacing off |
+| `RECONCILE_INTERVAL_MS` | `30000` | Time between sweeps |
+| `MOCK_RAZORPAY_OUTCOME`, `MOCK_STRIPE_OUTCOME` | `SUCCESS` | `SUCCESS`, `FAILED`, `UNKNOWN`, `TIMEOUT`, `RATE_LIMITED` or `LOST_RESPONSE` |
+| `MOCK_*_STATUS_OUTCOME`, `MOCK_*_LATENCY_MS` | unset | Reconciliation answer and response delay |
 
-Run `go test ./...` and `go vet ./...`. Unit tests cover provider routing, rate limiting, mock outcomes, timeouts, and lost responses. PostgreSQL integration tests cover concurrent idempotency, conflicting fingerprints, concurrent duplicate ledger posting, safe reconciliation claims, and upgrades from the original schema. Those tests skip unless `DB_TEST_DSN` points to a disposable test database; they create and drop a temporary schema.
+## Known limits
 
-No fixed throughput claim is made. Measure throughput and tail latency on a documented environment before making capacity claims. The project does not implement live provider credentials, webhooks, settlement, refunds, fraud workflows, a globally distributed rate limiter, or a configured PostgreSQL read replica.
+- The API has no authentication, so `merchant_id` is trusted as sent.
+- The provider rate limit is per process, not shared between replicas.
+- A declined payment is not retried with another provider.
+- Routing does not separate customer declines from provider faults; both count as failures.
+- Refunds, webhooks and settlement are not implemented.

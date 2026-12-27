@@ -102,7 +102,8 @@ func (s *paymentService) CreatePayment(ctx context.Context, payment *domain.Paym
 	defer cancel()
 	release, err := s.limiter.Acquire(providerCtx, selected.Name)
 	if err != nil {
-		return s.resolveUnknown(ctx, current, selected.ID)
+		// The provider was never called, so this must not count against its health.
+		return s.resolveUnknown(ctx, current)
 	}
 	response, callErr := s.executor.Execute(providerCtx, selected.Name, provider.PaymentRequest{PaymentID: current.ID, IdempotencyKey: current.ID, Amount: current.Amount, Currency: current.Currency})
 	if errors.Is(callErr, provider.ErrRateLimited) {
@@ -112,7 +113,10 @@ func (s *paymentService) CreatePayment(ctx context.Context, payment *domain.Paym
 	}
 	release()
 	if callErr != nil || response == nil {
-		return s.resolveUnknown(ctx, current, selected.ID)
+		if ctx.Err() == nil { // A disconnected client says nothing about provider health.
+			s.recordOutcome(current.ID, selected.ID, string(domain.PaymentUnknown))
+		}
+		return s.resolveUnknown(ctx, current)
 	}
 	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer writeCancel()
@@ -138,14 +142,13 @@ func (s *paymentService) CreatePayment(ctx context.Context, payment *domain.Paym
 	return current, nil
 }
 
-func (s *paymentService) resolveUnknown(ctx context.Context, payment *domain.Payment, providerID string) (*domain.Payment, error) {
+func (s *paymentService) resolveUnknown(ctx context.Context, payment *domain.Payment) (*domain.Payment, error) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := s.payments.Resolve(writeCtx, payment.ID, domain.PaymentUnknown, ""); err != nil {
 		return payment, err
 	}
 	payment.Status = domain.PaymentUnknown
-	s.recordOutcome(payment.ID, providerID, string(domain.PaymentUnknown))
 	return payment, nil
 }
 

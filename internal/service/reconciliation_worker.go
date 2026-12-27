@@ -18,7 +18,15 @@ type OutcomeAggregator interface {
 	ProviderMetrics(ctx context.Context) (map[string]domain.ProviderRoutingMetrics, error)
 }
 
+const (
+	reconcileBatchSize       = 20
+	defaultReconcileInterval = 30 * time.Second
+)
+
 type ReconciliationWorker struct {
+	// Interval is the time between sweeps. Zero means defaultReconcileInterval.
+	Interval time.Duration
+
 	payments       repository.PaymentRepository
 	providers      repository.ProviderRepository
 	providerStatus repository.ProviderStatusRepository
@@ -43,33 +51,56 @@ func NewReconciliationWorker(payments repository.PaymentRepository, providers re
 }
 
 func (w *ReconciliationWorker) Run(ctx context.Context) {
-	reconcileTicker := time.NewTicker(5 * time.Minute)
-	defer reconcileTicker.Stop()
-	aggregateTicker := time.NewTicker(5 * time.Second)
-	defer aggregateTicker.Stop()
-	w.reconcileBatch(ctx)
+	interval := w.Interval
+	if interval <= 0 {
+		interval = defaultReconcileInterval
+	}
+	// Aggregation runs separately so that a long backlog cannot freeze routing weights.
+	var aggregation sync.WaitGroup
+	aggregation.Add(1)
+	go func() {
+		defer aggregation.Done()
+		every(ctx, 5*time.Second, w.aggregateOutcomes)
+	}()
+	w.reconcileDue(ctx)
+	every(ctx, interval, w.reconcileDue)
+	aggregation.Wait()
+}
+
+func every(ctx context.Context, interval time.Duration, run func(context.Context)) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-reconcileTicker.C:
-			w.reconcileBatch(ctx)
-		case <-aggregateTicker.C:
-			w.aggregateOutcomes(ctx)
+		case <-ticker.C:
+			run(ctx)
 		}
 	}
 }
 
-func (w *ReconciliationWorker) reconcileBatch(ctx context.Context) {
+// reconcileDue keeps claiming batches until no due work is left. It terminates because every
+// claimed payment is either resolved, rescheduled into the future, or still under its lease.
+func (w *ReconciliationWorker) reconcileDue(ctx context.Context) {
+	for ctx.Err() == nil {
+		if w.reconcileBatch(ctx) < reconcileBatchSize {
+			return
+		}
+	}
+}
+
+// reconcileBatch returns the number of payments it claimed.
+func (w *ReconciliationWorker) reconcileBatch(ctx context.Context) int {
 	claimCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	jobs, err := w.payments.ClaimReconciliation(claimCtx, 20)
+	jobs, err := w.payments.ClaimReconciliation(claimCtx, reconcileBatchSize)
 	cancel()
 	if err != nil {
 		log.Printf("claim reconciliation batch: %v", err)
-		return
+		return 0
 	}
 	if len(jobs) == 0 {
-		return
+		return 0
 	}
 	type result struct {
 		job      domain.ReconciliationJob
@@ -103,6 +134,7 @@ func (w *ReconciliationWorker) reconcileBatch(ctx context.Context) {
 		}
 		retryCancel()
 	}
+	return len(jobs)
 }
 
 func (w *ReconciliationWorker) reconcile(parent context.Context, job domain.ReconciliationJob) bool {
@@ -154,7 +186,7 @@ func (w *ReconciliationWorker) reconcile(parent context.Context, job domain.Reco
 			_ = w.payments.UpdateProviderAttempt(ctx, job.PaymentID, "UNKNOWN", "")
 			return false
 		}
-		return w.applyOutcome(ctx, job, response)
+		return w.applyOutcome(ctx, job, response, true)
 	}
 	providerRecord, err := w.providers.GetByID(ctx, job.ProviderID)
 	if err != nil {
@@ -179,6 +211,7 @@ func (w *ReconciliationWorker) reconcile(parent context.Context, job domain.Reco
 	if err != nil || response == nil {
 		return false
 	}
+	paymentCalled := false
 	if strings.EqualFold(response.Status, provider.OutcomeNotFound) {
 		release, err = w.limiter.Acquire(ctx, providerRecord.Name)
 		if err != nil {
@@ -194,11 +227,15 @@ func (w *ReconciliationWorker) reconcile(parent context.Context, job domain.Reco
 		if err != nil || response == nil {
 			return false
 		}
+		paymentCalled = true
 	}
-	return w.applyOutcome(ctx, job, response)
+	return w.applyOutcome(ctx, job, response, paymentCalled)
 }
 
-func (w *ReconciliationWorker) applyOutcome(ctx context.Context, job domain.ReconciliationJob, response *provider.PaymentResponse) bool {
+// applyOutcome stores a definitive provider answer. It affects routing only when the worker
+// made a payment call: a status lookup describes an attempt whose outcome was already
+// counted, and counting it again would hide lost responses behind a second SUCCESS.
+func (w *ReconciliationWorker) applyOutcome(ctx context.Context, job domain.ReconciliationJob, response *provider.PaymentResponse, paymentCalled bool) bool {
 	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer writeCancel()
 	switch normalizeProviderStatus(response.Status) {
@@ -207,14 +244,18 @@ func (w *ReconciliationWorker) applyOutcome(ctx context.Context, job domain.Reco
 			log.Printf("reconciliation capture for %s: %v", job.PaymentID, err)
 			return false
 		}
-		w.recordOutcome(job.PaymentID, job.ProviderID, provider.OutcomeSuccess)
+		if paymentCalled {
+			w.recordOutcome(job.PaymentID, job.ProviderID, provider.OutcomeSuccess)
+		}
 		return true
 	case domain.PaymentFailed:
 		if err := w.payments.Resolve(writeCtx, job.PaymentID, domain.PaymentFailed, response.ProviderReferenceID); err != nil {
 			log.Printf("reconciliation failure update for %s: %v", job.PaymentID, err)
 			return false
 		}
-		w.recordOutcome(job.PaymentID, job.ProviderID, provider.OutcomeFailed)
+		if paymentCalled {
+			w.recordOutcome(job.PaymentID, job.ProviderID, provider.OutcomeFailed)
+		}
 		return true
 	default:
 		_ = w.payments.UpdateProviderAttempt(writeCtx, job.PaymentID, "UNKNOWN", response.ProviderReferenceID)

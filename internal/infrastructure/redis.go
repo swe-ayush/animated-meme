@@ -20,6 +20,11 @@ const (
 	routingOutcomesKey  = "payment:routing:outcomes"
 	outcomeQueueKey     = "payment:routing:outcome-queue"
 	routingWindowPrefix = "payment:routing:window:"
+
+	// Values returned per provider by the routing script: id, base weight, then
+	// SUCCESS, FAILED and UNKNOWN for the current and previous windows.
+	routingFields = 8
+	routingPrior  = 5
 )
 
 func RedisSetNX(ctx context.Context, address, key, value string, ttl time.Duration) (bool, error) {
@@ -56,8 +61,10 @@ for i=1,#ARGV,2 do
   table.insert(result,redis.call('HGET',KEYS[1],id) or fallback)
   table.insert(result,redis.call('HGET',KEYS[2],id..':SUCCESS') or '0')
   table.insert(result,redis.call('HGET',KEYS[2],id..':FAILED') or '0')
+  table.insert(result,redis.call('HGET',KEYS[2],id..':UNKNOWN') or '0')
   table.insert(result,redis.call('HGET',KEYS[3],id..':SUCCESS') or '0')
   table.insert(result,redis.call('HGET',KEYS[3],id..':FAILED') or '0')
+  table.insert(result,redis.call('HGET',KEYS[3],id..':UNKNOWN') or '0')
 end
 return result`
 	args := []string{"EVAL", script, "3", routingWeightsKey, currentKey, previousKey}
@@ -69,28 +76,37 @@ return result`
 		return nil, err
 	}
 	values, ok := value.([]any)
-	if !ok || len(values) != 6*len(fallback) {
+	if !ok || len(values) != routingFields*len(fallback) {
 		return nil, errors.New("invalid Redis routing response")
 	}
 	result := make(map[string]int, len(fallback))
-	for i := 0; i < len(values); i += 6 {
+	for i := 0; i < len(values); i += routingFields {
 		id := fmt.Sprint(values[i])
 		defaultWeight := fallback[id]
 		base := defaultWeight
 		if parsed, parseErr := strconv.Atoi(fmt.Sprint(values[i+1])); parseErr == nil && parsed > 0 {
 			base = parsed
 		}
-		success := parseCounter(fmt.Sprint(values[i+2])) + parseCounter(fmt.Sprint(values[i+4]))
-		failure := parseCounter(fmt.Sprint(values[i+3])) + parseCounter(fmt.Sprint(values[i+5]))
-		total := success + failure
-		if total == 0 {
-			result[id] = base
-			continue
+		counts := make([]int, routingFields-2)
+		for j := range counts {
+			counts[j] = parseCounter(fmt.Sprint(values[i+2+j]))
 		}
-		// Keep every configured provider routable while reducing weight for poor recent outcomes.
-		result[id] = max(1, base*(total+success)/(2*total))
+		success := counts[0] + counts[3]
+		unhealthy := counts[1] + counts[2] + counts[4] + counts[5]
+		result[id] = adjustedWeight(base, success, unhealthy)
 	}
 	return result, nil
+}
+
+// adjustedWeight scales a configured weight by the recent success rate. Unhealthy outcomes
+// are both FAILED and UNKNOWN: a provider that times out must lose traffic too.
+//
+// routingPrior acts as that many assumed successes, so one early failure does not swing
+// routing. A provider never drops below a tenth of its weight, which leaves enough probe
+// traffic to notice when it recovers.
+func adjustedWeight(base, success, unhealthy int) int {
+	floor := max(1, base/10)
+	return max(floor, base*(success+routingPrior)/(success+unhealthy+routingPrior))
 }
 
 func RedisProviderMetrics(ctx context.Context, address string) (map[string]domain.ProviderRoutingMetrics, error) {
@@ -120,7 +136,7 @@ func RedisProviderMetrics(ctx context.Context, address string) (map[string]domai
 	metrics := make(map[string]domain.ProviderRoutingMetrics)
 	for key, count := range all {
 		parts := strings.SplitN(key, ":", 2)
-		if len(parts) != 2 || (parts[1] != "SUCCESS" && parts[1] != "FAILED") {
+		if len(parts) != 2 || (parts[1] != "SUCCESS" && parts[1] != "FAILED" && parts[1] != "UNKNOWN") {
 			continue
 		}
 		metric := metrics[parts[0]]

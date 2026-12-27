@@ -48,6 +48,13 @@ func (l *ProviderRateLimiter) Acquire(ctx context.Context, providerName string) 
 	if limit.next.After(startAt) {
 		startAt = limit.next
 	}
+	// Never reserve a slot the caller cannot use. Abandoned slots would push next further
+	// away on every timeout and lock the provider out long after it has recovered.
+	if deadline, ok := ctx.Deadline(); ok && startAt.After(deadline) {
+		limit.mu.Unlock()
+		<-limit.semaphore
+		return nil, context.DeadlineExceeded
+	}
 	limit.next = startAt.Add(limit.interval)
 	limit.mu.Unlock()
 	wait := time.Until(startAt)
@@ -90,12 +97,10 @@ func (l *ProviderRateLimiter) ObserveSuccess(providerName string) {
 	limit := l.provider(providerName)
 	limit.mu.Lock()
 	defer limit.mu.Unlock()
-	if limit.baseInterval == 0 {
-		limit.baseInterval = 100 * time.Millisecond
-	}
 	if limit.interval > limit.baseInterval {
 		limit.interval = limit.interval * 3 / 4
-		if limit.interval < limit.baseInterval {
+		// The millisecond cutoff lets an unpaced provider (base interval 0) return to zero.
+		if limit.interval < max(limit.baseInterval, time.Millisecond) {
 			limit.interval = limit.baseInterval
 		}
 	}

@@ -68,13 +68,15 @@ func main() {
 	seedCancel()
 	payments := &infrastructure.PaymentStore{DB: db}
 	providers := []provider.Provider{provider.NewMockRazorpay(mockBehavior("MOCK_RAZORPAY")), provider.NewMockStripe(mockBehavior("MOCK_STRIPE"))}
-	limiter := service.NewProviderRateLimiter(map[string]time.Duration{"RAZORPAY": 100 * time.Millisecond, "STRIPE": 100 * time.Millisecond})
+	providerInterval := envMillis("PROVIDER_MIN_INTERVAL_MS", 100*time.Millisecond)
+	limiter := service.NewProviderRateLimiter(map[string]time.Duration{"RAZORPAY": providerInterval, "STRIPE": providerInterval})
 	redisAddress := env("REDIS_ADDR", "localhost:6379")
 	routingSignals := infrastructure.RedisRoutingStore{Address: redisAddress}
 	paymentService := service.NewPaymentService(payments, providerRepository, service.NewProviderRoutingService(), service.NewProviderExecutionService(providers), limiter, routingSignals)
 	a := &api{db: db, paymentService: paymentService}
 	workerCtx, stopWorkers := context.WithCancel(context.Background())
 	reconciler := service.NewReconciliationWorker(payments, providerRepository, providerRepository, providers, service.NewProviderRoutingService(), limiter, routingSignals, routingSignals)
+	reconciler.Interval = envMillis("RECONCILE_INTERVAL_MS", 30*time.Second)
 	workerDone := make(chan struct{})
 	go func() { defer close(workerDone); reconciler.Run(workerCtx) }()
 	partitionWorkerDone := make(chan struct{})
@@ -196,6 +198,14 @@ func writeError(w http.ResponseWriter, status int, message string) {
 func env(key, fallback string) string {
 	if value := os.Getenv(key); value != "" {
 		return value
+	}
+	return fallback
+}
+
+// envMillis reads a duration in milliseconds. Zero is valid and disables provider pacing.
+func envMillis(key string, fallback time.Duration) time.Duration {
+	if millis, err := strconv.Atoi(os.Getenv(key)); err == nil && millis >= 0 {
+		return time.Duration(millis) * time.Millisecond
 	}
 	return fallback
 }

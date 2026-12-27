@@ -92,6 +92,10 @@ func TestPaymentStoreIdempotencyConcurrencyAndLedger(t *testing.T) {
 	if _, created, err := store.CreateOrGet(context.Background(), second); err != nil || !created {
 		t.Fatalf("create claimable payment: created=%v err=%v", created, err)
 	}
+	if jobs, err := store.ClaimReconciliation(context.Background(), 1); err != nil || len(jobs) != 0 {
+		t.Fatalf("payment inside its grace period: claimed %d jobs, err=%v; want none", len(jobs), err)
+	}
+	makeReconcilable(t, db)
 	startClaims := make(chan struct{})
 	var claimGroup sync.WaitGroup
 	var claimMu sync.Mutex
@@ -170,6 +174,14 @@ func TestMigrationsUpgradeLegacySchema(t *testing.T) {
 	}
 	if attempts != 1 || entries != 2 {
 		t.Fatalf("legacy provider attempts=%d ledger entries=%d", attempts, entries)
+	}
+}
+
+// makeReconcilable ends the grace period that protects payments still being processed.
+func makeReconcilable(t *testing.T, db *sql.DB) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE payments SET next_reconcile_at=NOW()-INTERVAL '1 second'`); err != nil {
+		t.Fatal(err)
 	}
 }
 

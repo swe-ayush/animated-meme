@@ -150,18 +150,23 @@ func (s *PaymentStore) CaptureAndPost(ctx context.Context, id, providerReference
 	return tx.Commit()
 }
 
+// dueReconciliationQuery repeats the predicate of idx_payments_reconcile_due in its first
+// condition. It looks redundant, but without it PostgreSQL cannot match the partial index.
+const dueReconciliationQuery = `
+		SELECT txn_id FROM payments
+		WHERE payment_status IN ('PENDING','PROCESSING','UNKNOWN')
+		  AND ((payment_status IN ('PROCESSING','UNKNOWN') AND provider_id IS NOT NULL) OR (payment_status='PENDING' AND provider_id IS NULL))
+		  AND next_reconcile_at <= NOW() AND (reconcile_lease_until IS NULL OR reconcile_lease_until < NOW())
+		ORDER BY next_reconcile_at,updated_at
+		LIMIT $1 FOR UPDATE SKIP LOCKED
+`
+
 func (s *PaymentStore) ClaimReconciliation(ctx context.Context, limit int) ([]domain.ReconciliationJob, error) {
 	if limit < 1 || limit > 256 {
 		return nil, errors.New("reconciliation batch must be between 1 and 256")
 	}
 	owner := uuid.NewString()
-	rows, err := s.DB.QueryContext(ctx, `WITH due AS (
-		SELECT txn_id FROM payments
-		WHERE ((payment_status IN ('PROCESSING','UNKNOWN') AND provider_id IS NOT NULL) OR (payment_status='PENDING' AND provider_id IS NULL))
-		  AND next_reconcile_at <= NOW() AND (reconcile_lease_until IS NULL OR reconcile_lease_until < NOW())
-		ORDER BY next_reconcile_at,updated_at
-		LIMIT $1 FOR UPDATE SKIP LOCKED
-	)
+	rows, err := s.DB.QueryContext(ctx, `WITH due AS (`+dueReconciliationQuery+`)
 	UPDATE payments p SET reconcile_lease_owner=$2,reconcile_lease_until=NOW()+INTERVAL '20 seconds',
 		reconcile_attempts=reconcile_attempts+1,updated_at=NOW()
 	FROM due WHERE p.txn_id=due.txn_id
